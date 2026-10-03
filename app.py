@@ -1,5 +1,3 @@
-"""Fall detection server: RTSP -> YOLO26-Pose -> MJPEG/API (PTZ optional).
-"""
 
 import os
 import time
@@ -18,16 +16,12 @@ from flask import (
 from flask_cors import CORS
 from ultralytics import YOLO
 
-# =====================================================================
-# CONFIG
-# =====================================================================
-# Co the set RTSP_URL day du (uu tien), hoac chi sua IP/USER/PASS/PATH ben duoi.
+
 _RTSP_IP   = os.environ.get("RTSP_IP", "192.168.1.8")
 _RTSP_PORT = os.environ.get("RTSP_PORT", "554")
 _RTSP_USER = os.environ.get("RTSP_USER", "admin")
 _RTSP_PASS = os.environ.get("RTSP_PASS", "JuLdN5Qv")
-# Duong dan sau cong 554 — TUY CAMERA, khong phai camera nao cung nhu nhau.
-# Neu chua biet path dung, chay file test_rtsp.py truoc de do tu dong.
+
 _RTSP_PATH = os.environ.get("RTSP_PATH", "/live/ch00_0")
 
 RTSP_URL = os.environ.get(
@@ -35,17 +29,14 @@ RTSP_URL = os.environ.get(
     f"rtsp://{_RTSP_USER}:{_RTSP_PASS}@{_RTSP_IP}:{_RTSP_PORT}{_RTSP_PATH}",
 )
 
-# Timeout ket noi RTSP (giay). Mac dinh FFmpeg cho phep toi 30s truoc khi bao
-# "Stream timeout" — qua lau khi dang do sai URL. Giam xuong de phat hien
-# nhanh cau hinh sai va thu lai som hon.
 RTSP_CONNECT_TIMEOUT_SEC = int(os.environ.get("RTSP_CONNECT_TIMEOUT_SEC", "6"))
 
 MODEL_PATH = os.environ.get("MODEL_PATH", "yolo26n-pose.pt")   # yolo26n/s/m/l/x-pose.pt
-TRACKER_CFG = "bytetrack.yaml"          # co san trong ultralytics, khong can file rieng
+TRACKER_CFG = "bytetrack.yaml"          
 CONF_THRES = 0.45
 IOU_THRES = 0.5
-TARGET_FPS = 15                          # fps xu ly/hien thi (khong phai fps model)
-RESIZE_TO = (960, 540)                   # None neu muon giu nguyen do phan giai goc
+TARGET_FPS = 15                          
+RESIZE_TO = (960, 540)                   
 
 # Nguong phat hien te nga
 FALL_ASPECT_RATIO   = 1.35   # bbox.width / bbox.height >= nguong -> nam ngang
@@ -70,27 +61,19 @@ ONVIF_USERNAME = os.environ.get("ONVIF_USERNAME", _RTSP_USER)
 ONVIF_PASSWORD = os.environ.get("ONVIF_PASSWORD", _RTSP_PASS)
 PTZ_DEFAULT_SPEED = 0.5
 
-# ---- Zoom so (crop + resize tren frame, khong can camera ho tro zoom quang hoc) ----
+
 MAX_DIGITAL_ZOOM = 4.0
 ZOOM_STEP = 0.2
 
-# TCP + stimeout de khong treo 30s khi ket noi. LUU Y: truoc day chuoi nay
-# co them buffer_size;0|max_delay;0|reorder_queue_size;0 — cac co nay tren
-# mot so ban FFmpeg di kem OpenCV (vi du tren Windows) gay treo qua trinh mo
-# luong toi khi het stimeout thay vi bao loi ngay. Da rut gon lai con bo
-# options da kiem chung hoat dong on dinh.
 os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = (
     "rtsp_transport;tcp"
     f"|stimeout;{RTSP_CONNECT_TIMEOUT_SEC * 1_000_000}"
     "|fflags;nobuffer"
 )
 
-# =====================================================================
-# FLASK
-# =====================================================================
 app = Flask(__name__, static_folder="web", static_url_path="", template_folder="web")
 
-# Enable cross-origin access for a separately hosted frontend.
+
 CORS(app)
 
 
@@ -184,8 +167,6 @@ def _onvif_connect():
 
 threading.Thread(target=_onvif_connect, daemon=True, name="onvif-connect").start()
 
-# Worker rieng gui lenh PTZ — route HTTP chi ghi "van toc muon", worker doc va
-# gui ONVIF, tach hoan toan khoi vong doi request HTTP (phan hoi ngay lap tuc).
 _ptz_lock = threading.Lock()
 _ptz_vx = 0.0
 _ptz_vy = 0.0
@@ -251,7 +232,7 @@ def ptz_set(vx: float, vy: float):
         print(f"[PTZ] set vx={_ptz_vx:.3f}, vy={_ptz_vy:.3f}")
     except Exception:
         pass
-    # Wake worker thread to process the new velocity immediately
+   
     _ptz_event.set()
 
 
@@ -365,7 +346,7 @@ def _classify_posture(is_fallen: bool, aspect: float, angle, bbox, keypoints):
                 return "Ngoi"
 
     if angle is None and aspect < 0.9:
-        # Khong du keypoint dang tin cay nhung bbox cao/hep -> nhieu kha nang dung
+ 
         return "Dung"
 
     return "Dung"
@@ -422,7 +403,6 @@ persons_state: list = []     # danh sach nguoi o frame moi nhat, dung cho /statu
 zoom_level = 1.0
 ptz_speed = PTZ_DEFAULT_SPEED
 
-# (No ngrok variables here)
 
 cap_lock = threading.Lock()
 cap = None
