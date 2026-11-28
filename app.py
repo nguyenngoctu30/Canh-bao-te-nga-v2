@@ -1,35 +1,13 @@
-
-import os
-import time
-import json
-import math
-import threading
-import queue
+import os, time, json, math, hmac, queue, uuid, threading, functools
 from collections import deque
 from datetime import datetime
+from urllib.parse import quote, unquote, urlparse
 
 import cv2
 import numpy as np
-from flask import (
-    Flask, Response, request, jsonify, send_from_directory, render_template
-)
+from flask import Flask, Response, request, jsonify, send_from_directory, abort
 from flask_cors import CORS
 from ultralytics import YOLO
-
-
-_RTSP_IP   = os.environ.get("RTSP_IP", "192.168.1.8")
-_RTSP_PORT = os.environ.get("RTSP_PORT", "554")
-_RTSP_USER = os.environ.get("RTSP_USER", "admin")
-_RTSP_PASS = os.environ.get("RTSP_PASS", "JuLdN5Qv")
-
-_RTSP_PATH = os.environ.get("RTSP_PATH", "/live/ch00_0")
-
-RTSP_URL = os.environ.get(
-    "RTSP_URL",
-    f"rtsp://{_RTSP_USER}:{_RTSP_PASS}@{_RTSP_IP}:{_RTSP_PORT}{_RTSP_PATH}",
-)
-
-RTSP_CONNECT_TIMEOUT_SEC = int(os.environ.get("RTSP_CONNECT_TIMEOUT_SEC", "6"))
 
 MODEL_PATH = os.environ.get("MODEL_PATH", "yolo26n-pose.pt")   # yolo26n/s/m/l/x-pose.pt
 TRACKER_CFG = "bytetrack.yaml"          
@@ -41,29 +19,28 @@ RESIZE_TO = (960, 540)
 # Nguong phat hien te nga
 FALL_ASPECT_RATIO   = 1.35   # bbox.width / bbox.height >= nguong -> nam ngang
 FALL_ANGLE_DEG       = 55     # goc than (vai-hong) so voi phuong thang dung >= nguong -> nam
-FALL_CONFIRM_FRAMES  = 12     # so frame lien tiep thoa dieu kien moi bao "TE NGA" (chong bao gia)
+FALL_CONFIRM_FRAMES  = 6     # so frame lien tiep thoa dieu kien moi bao "TE NGA" (chong bao gia)
 FALL_RECOVER_FRAMES  = 20     # so frame lien tiep KHONG thoa dieu kien moi go trang thai
 TRACK_TIMEOUT_SEC    = 5.0    # qua thoi gian nay khong thay ID -> xoa khoi bo nho
 
-BASE_DIR   = os.path.dirname(os.path.abspath(__file__))
-ALERT_DIR  = os.path.join(BASE_DIR, "alerts")
-ALERTS_LOG = os.path.join(ALERT_DIR, "alerts.json")
-os.makedirs(ALERT_DIR, exist_ok=True)
 
-# ---- Dieu khien goc camera (PTZ qua ONVIF) ----
-# Nhieu camera PTZ dung chung IP nhung PORT ONVIF khac PORT RTSP (554).
-# Neu camera khong ho tro PTZ/ONVIF, cu de ONVIF_ENABLED=false — web van
-# chay binh thuong, chi an di khoi joystick.
-ONVIF_ENABLED  = os.environ.get("ONVIF_ENABLED", "true").lower() in ("1", "true", "yes")
-ONVIF_IP       = os.environ.get("ONVIF_IP", _RTSP_IP)
-ONVIF_PORT     = int(os.environ.get("ONVIF_PORT", "8899"))
-ONVIF_USERNAME = os.environ.get("ONVIF_USERNAME", _RTSP_USER)
-ONVIF_PASSWORD = os.environ.get("ONVIF_PASSWORD", _RTSP_PASS)
+RTSP_CONNECT_TIMEOUT_SEC = int(os.environ.get("RTSP_CONNECT_TIMEOUT_SEC", "6"))
+ADMIN_TOKEN = os.environ.get("ADMIN_TOKEN", "")   # neu dat: them/sua/xoa camera phai gui kem ma nay
+VEL_WINDOW_SEC = 0.8      # cua so do van toc roi (giay)
+FAST_LOOKBACK_SEC = 3.0   # roi nhanh trong vong N giay truoc khi nam
+STILL_MOVE_RATIO = 0.35   # dich chuyen > 35% chieu cao nguoi = coi la dang di chuyen
 PTZ_DEFAULT_SPEED = 0.5
-
-
 MAX_DIGITAL_ZOOM = 4.0
 ZOOM_STEP = 0.2
+ENCODE_PARAMS = [int(cv2.IMWRITE_JPEG_QUALITY), 78]
+FRAME_INTERVAL = 1.0 / TARGET_FPS
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+WEB_DIR = os.path.join(BASE_DIR, "web") if os.path.isdir(os.path.join(BASE_DIR, "web")) else BASE_DIR
+ALERT_DIR = os.path.join(BASE_DIR, "alerts")
+ALERTS_LOG = os.path.join(ALERT_DIR, "alerts.json")
+CAMERAS_FILE = os.path.join(BASE_DIR, "cameras.json")
+os.makedirs(ALERT_DIR, exist_ok=True)
 
 os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = (
     "rtsp_transport;tcp"
@@ -71,15 +48,68 @@ os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = (
     "|fflags;nobuffer"
 )
 
-app = Flask(__name__, static_folder="web", static_url_path="", template_folder="web")
-
-
+app = Flask(__name__, static_folder=None)
 CORS(app)
 
 
 # =====================================================================
-# COCO-17 KEYPOINTS (chuan YOLO-Pose) + skeleton de ve
+# CAU HINH CAMERA — luu trong cameras.json, them/sua/xoa ngay tren web
 # =====================================================================
+def _norm(d, old=None):
+    old = old or {}
+    def pick(k, dflt=""):
+        v = d.get(k)
+        if v is None:
+            v = old.get(k, dflt)
+        return str(v).strip()
+    path = pick("path", "/live/ch00_0") or "/live/ch00_0"
+    return {
+        "id": old.get("id") or "cam" + uuid.uuid4().hex[:6],
+        "name": pick("name") or "Camera",
+        "ip": pick("ip"),
+        "port": pick("port", "554") or "554",
+        "user": pick("user", "admin"),
+        "password": str(d.get("password") or "").strip() or old.get("password", ""),
+        "path": path if path.startswith("/") else "/" + path,
+        "onvif_enabled": bool(d.get("onvif_enabled", old.get("onvif_enabled", True))),
+        "onvif_port": int(d.get("onvif_port") or old.get("onvif_port") or 8899),
+    }
+
+
+def rtsp_url(c):
+    cred = f"{quote(c['user'], safe='')}:{quote(c['password'], safe='')}@" if c["user"] else ""
+    return f"rtsp://{cred}{c['ip']}:{c['port']}{c['path']}"
+
+
+def _load_cfgs():
+    if os.path.exists(CAMERAS_FILE):
+        try:
+            with open(CAMERAS_FILE, encoding="utf-8") as f:
+                return json.load(f)
+        except Exception as e:
+            print(f"[CFG] Khong doc duoc cameras.json: {e}")
+            return []
+    env = os.environ   # lan dau chay: tao camera tu bien moi truong cu (neu co)
+    extra = {"name": "Camera 1", "onvif_port": env.get("ONVIF_PORT", "8899"),
+             "onvif_enabled": env.get("ONVIF_ENABLED", "true").lower() in ("1", "true", "yes")}
+    if env.get("RTSP_URL"):
+        u = urlparse(env["RTSP_URL"])
+        return [_norm({**extra, "ip": u.hostname, "port": u.port or 554, "user": unquote(u.username or ""),
+                       "password": unquote(u.password or ""), "path": (u.path or "/") + ("?" + u.query if u.query else "")})]
+    if env.get("RTSP_IP"):
+        return [_norm({**extra, "ip": env["RTSP_IP"], "port": env.get("RTSP_PORT", "554"),
+                       "user": env.get("RTSP_USER", "admin"), "password": env.get("RTSP_PASS", ""),
+                       "path": env.get("RTSP_PATH", "/live/ch00_0")})]
+    return []
+
+
+def _save_cfgs():
+    tmp = CAMERAS_FILE + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump([c.cfg for c in cams.values()], f, ensure_ascii=False, indent=2)
+    os.replace(tmp, CAMERAS_FILE)
+
+
 KP_NAMES = [
     "nose", "l_eye", "r_eye", "l_ear", "r_ear",
     "l_shoulder", "r_shoulder", "l_elbow", "r_elbow",
@@ -93,165 +123,6 @@ SKELETON = [
     (0, 5), (0, 6),
 ]
 KP_CONF_MIN = 0.30
-
-# =====================================================================
-# MODEL — nap YOLO26-Pose o thread rieng, khong chan khoi dong server
-# =====================================================================
-MODEL_OK = False
-model = None
-
-
-def _load_model():
-    global model, MODEL_OK
-    try:
-        print(f"[YOLO] Dang nap model {MODEL_PATH} ...")
-        model = YOLO(MODEL_PATH)
-        # warm-up 1 lan cho GPU/CPU "nong may"
-        model.predict(np.zeros((640, 640, 3), dtype=np.uint8), verbose=False)
-        MODEL_OK = True
-        print("[YOLO] San sang.")
-    except Exception as e:
-        print(f"[YOLO] Loi nap model: {e}")
-
-
-threading.Thread(target=_load_model, daemon=True, name="yolo-loader").start()
-
-
-# =====================================================================
-# ONVIF / PTZ — dieu khien goc camera tu web (joystick)
-# =====================================================================
-PTZ_OK = False
-ptz_svc = None
-token = None
-
-
-def _onvif_connect():
-    global PTZ_OK, ptz_svc, token
-    if not ONVIF_ENABLED:
-        print("[ONVIF] Da tat trong cau hinh (ONVIF_ENABLED=false) — bo qua PTZ.")
-        return
-    try:
-        from onvif import ONVIFCamera
-    except ImportError:
-        print("[ONVIF] Chua cai thu vien 'onvif-zeep'. Chay: pip install onvif-zeep")
-        print("[ONVIF] Web van chay binh thuong, chi khong dieu khien duoc goc camera.")
-        return
-    try:
-        # Try to detect wsdl folder from installed onvif package and pass it
-        wsdl_dir = None
-        try:
-            import onvif as _onvif_mod
-            candidate = os.path.join(os.path.dirname(_onvif_mod.__file__), 'wsdl')
-            if os.path.isdir(candidate):
-                wsdl_dir = candidate
-        except Exception:
-            wsdl_dir = None
-
-        if wsdl_dir:
-            cam = ONVIFCamera(ONVIF_IP, ONVIF_PORT, ONVIF_USERNAME, ONVIF_PASSWORD, wsdl_dir=wsdl_dir)
-        else:
-            cam = ONVIFCamera(ONVIF_IP, ONVIF_PORT, ONVIF_USERNAME, ONVIF_PASSWORD)
-        media = cam.create_media_service()
-        # create PTZ service and token
-        ptz = cam.create_ptz_service()
-        tkn = media.GetProfiles()[0].token
-        # assign to globals
-        globals()['ptz_svc'] = ptz
-        globals()['token'] = tkn
-        PTZ_OK = True
-        print(f"[ONVIF] Da ket noi PTZ tai {ONVIF_IP}:{ONVIF_PORT}")
-    except Exception as e:
-        print(f"[ONVIF] Khong ket noi duoc PTZ ({ONVIF_IP}:{ONVIF_PORT}): {e}")
-        print("[ONVIF] Kiem tra lai ONVIF_PORT — thuong khac cong RTSP (554).")
-
-
-threading.Thread(target=_onvif_connect, daemon=True, name="onvif-connect").start()
-
-_ptz_lock = threading.Lock()
-_ptz_vx = 0.0
-_ptz_vy = 0.0
-_ptz_event = threading.Event()
-
-
-def _ptz_worker():
-    sent_vx = sent_vy = 0.0
-    IDLE_TIMEOUT = 0.3
-    last_nonzero_t = 0.0
-
-    while True:
-        _ptz_event.wait(timeout=IDLE_TIMEOUT)
-        _ptz_event.clear()
-
-        if not PTZ_OK:
-            continue
-
-        with _ptz_lock:
-            vx, vy = _ptz_vx, _ptz_vy
-
-        now = time.monotonic()
-        moving = (vx != 0.0 or vy != 0.0)
-        if moving:
-            last_nonzero_t = now
-        idle = (now - last_nonzero_t) >= IDLE_TIMEOUT
-
-        if (vx, vy) == (sent_vx, sent_vy):
-            continue
-
-        if idle and vx == 0.0 and vy == 0.0:
-            if sent_vx != 0.0 or sent_vy != 0.0:
-                try:
-                    if ptz_svc is not None and token is not None:
-                        ptz_svc.Stop({"ProfileToken": token})
-                except Exception as e:
-                    print(f"[PTZ] Loi Stop: {e}")
-                sent_vx = sent_vy = 0.0
-            continue
-        try:
-            if ptz_svc is not None and token is not None:
-                req = ptz_svc.create_type("ContinuousMove")
-                req.ProfileToken = token
-                req.Velocity = {"PanTilt": {"x": vx, "y": vy}}
-                ptz_svc.ContinuousMove(req)
-                sent_vx, sent_vy = vx, vy
-        except Exception as e:
-            print(f"[PTZ] Loi ContinuousMove: {e}")
-
-
-threading.Thread(target=_ptz_worker, daemon=True, name="ptz-worker").start()
-
-
-def ptz_set(vx: float, vy: float):
-    """Cập nhật target velocity + wake worker ngay lập tức.
-
-    vx, vy: float in [-1.0, 1.0] representing pan (x) và tilt (y) velocities.
-    """
-    global _ptz_vx, _ptz_vy
-    with _ptz_lock:
-        _ptz_vx, _ptz_vy = float(vx), float(vy)
-    try:
-        print(f"[PTZ] set vx={_ptz_vx:.3f}, vy={_ptz_vy:.3f}")
-    except Exception:
-        pass
-   
-    _ptz_event.set()
-
-
-def ptz_move(x=0.0, y=0.0):
-    """Alias to set velocity (x=pan, y=tilt)."""
-    ptz_set(x, y)
-
-
-def ptz_stop():
-    """Alias to stop movement immediately."""
-    ptz_set(0.0, 0.0)
-
-
-# =====================================================================
-# FALL DETECTION — trang thai theo tung track ID
-# =====================================================================
-_track_lock = threading.Lock()
-_track_state: dict[int, dict] = {}
-# moi ID: {fall_count, recover_count, is_fallen, fall_since, last_seen}
 
 
 def _angle_from_vertical(p_top, p_bottom):
@@ -270,59 +141,80 @@ def _midpoint_if_visible(a, b):
     return None
 
 
-def _evaluate_fall(track_id, bbox, keypoints):
-    """Tra ve (is_fallen, newly_triggered, aspect_ratio, torso_angle)."""
+def _evaluate_fall(cam, track_id, bbox, keypoints):
+    """Tra ve (is_fallen, newly_triggered, aspect, angle, info).
+    Nam (tu the) + roi nhanh (van toc hong/dau) + nam bat dong X giay -> moi bao."""
     x1, y1, x2, y2 = bbox
     w, h = max(x2 - x1, 1), max(y2 - y1, 1)
     aspect = w / h
-
-    angle = None
+    angle = hip_y = head_y = None
     if keypoints is not None:
-        shoulder_mid = _midpoint_if_visible(keypoints[5], keypoints[6])
-        hip_mid = _midpoint_if_visible(keypoints[11], keypoints[12])
-        if shoulder_mid and hip_mid:
-            angle = _angle_from_vertical(shoulder_mid, hip_mid)
-
-    fallen_now = (aspect >= FALL_ASPECT_RATIO) or (angle is not None and angle >= FALL_ANGLE_DEG)
-
-    with _track_lock:
-        st = _track_state.setdefault(track_id, {
-            "fall_count": 0, "recover_count": 0,
-            "is_fallen": False, "fall_since": None,
-        })
-        st["last_seen"] = time.time()
-
-        if fallen_now:
-            st["fall_count"] += 1
-            st["recover_count"] = 0
-        else:
-            st["recover_count"] += 1
-            st["fall_count"] = 0
-
-        newly_triggered = False
-        if not st["is_fallen"] and st["fall_count"] >= FALL_CONFIRM_FRAMES:
-            st["is_fallen"] = True
-            st["fall_since"] = time.time()
-            newly_triggered = True
-        elif st["is_fallen"] and st["recover_count"] >= FALL_RECOVER_FRAMES:
-            st["is_fallen"] = False
-            st["fall_since"] = None
-
-        return st["is_fallen"], newly_triggered, round(aspect, 2), (round(angle, 1) if angle is not None else None)
-
-
-def _purge_stale_tracks():
+        sh = _midpoint_if_visible(keypoints[5], keypoints[6])
+        hp = _midpoint_if_visible(keypoints[11], keypoints[12])
+        if sh and hp:
+            angle = _angle_from_vertical(sh, hp)
+        if hp:
+            hip_y = hp[1]
+        hv = [k[1] for k in keypoints[:5] if k[2] >= KP_CONF_MIN]
+        if hv:
+            head_y = sum(hv) / len(hv)
+    hip_y = (y1 + y2) / 2 if hip_y is None else hip_y
+    head_y = y1 if head_y is None else head_y
+    cx, cy = (x1 + x2) / 2, (y1 + y2) / 2
+    lying = (aspect >= FALL_ASPECT_RATIO) or (angle is not None and angle >= FALL_ANGLE_DEG)
     now = time.time()
-    with _track_lock:
-        stale = [tid for tid, st in _track_state.items() if now - st.get("last_seen", now) > TRACK_TIMEOUT_SEC]
+    with cam.track_lock:
+        st = cam.tracks.setdefault(track_id, {
+            "lying": 0, "rec": 0, "fallen": False, "pending": False, "fast": False, "fast_t": -1e9,
+            "hist": deque(maxlen=40), "ref_h": h, "anchor": (cx, cy), "still_since": now})
+        st["last_seen"] = now
+        if not lying:                                   # chieu cao tham chieu luc dung (de chuan hoa van toc)
+            st["ref_h"] = max(h, st["ref_h"] * 0.995)
+        ref = max(st["ref_h"], 1.0)
+        hist = st["hist"]
+        hist.append((now, hip_y, head_y))
+        vel = 0.0                                       # van toc roi (chieu cao nguoi / giay), duong = di xuong
+        old = next((p for p in hist if now - p[0] <= VEL_WINDOW_SEC), None)
+        if old is not None and now - old[0] >= 0.3:
+            vel = max(hip_y - old[1], head_y - old[2]) / ref / (now - old[0])
+        if vel >= CFG["vel_thresh"]:
+            st["fast_t"] = now
+        if lying:
+            st["lying"] += 1
+            st["rec"] = 0
+        else:
+            st["rec"] += 1
+            st["lying"] = 0
+        newly, left = False, None
+        if st["rec"] >= FALL_RECOVER_FRAMES:            # dung day -> huy nghi ngo / go trang thai te nga
+            st["fallen"] = st["pending"] = False
+        elif not st["fallen"]:
+            if not st["pending"] and st["lying"] >= FALL_CONFIRM_FRAMES:
+                st.update(pending=True, fast=(now - st["fast_t"]) <= FAST_LOOKBACK_SEC,
+                          anchor=(cx, cy), still_since=now)
+            if st["pending"]:
+                if math.hypot(cx - st["anchor"][0], cy - st["anchor"][1]) / ref > STILL_MOVE_RATIO:
+                    st["anchor"], st["still_since"] = (cx, cy), now     # dang di chuyen -> dem lai
+                need = CFG["still_sec"] if st["fast"] else CFG["long_lying_sec"]
+                if need > 0:
+                    left = max(0.0, need - (now - st["still_since"]))
+                    if left <= 0:
+                        st["fallen"], newly = True, True
+        suspect = st["pending"] and st["fast"] and not st["fallen"]
+        return st["fallen"], newly, round(aspect, 2), (round(angle, 1) if angle is not None else None), {
+            "suspect": suspect, "slow": st["pending"] and not st["fast"] and not st["fallen"],
+            "left": round(left, 1) if (left is not None and suspect) else None, "vel": round(vel, 2)}
+
+
+def _purge_stale_tracks(cam):
+    now = time.time()
+    with cam.track_lock:
+        stale = [tid for tid, st in cam.tracks.items() if now - st.get("last_seen", now) > TRACK_TIMEOUT_SEC]
         for tid in stale:
-            del _track_state[tid]
+            del cam.tracks[tid]
 
 
-# =====================================================================
-# PHAN TICH DANG NGUOI (posture) — chi tiet hon co/khong te nga
-# Dung cho hien thi web: Dung / Ngoi / Nam-te nga / Khong ro
-# =====================================================================
+
 def _classify_posture(is_fallen: bool, aspect: float, angle, bbox, keypoints):
     """Phan loai dang nguoi de hien thi chi tiet tren web.
     is_fallen: ket qua da qua debounce (dung de bao dong, giu nguyen).
@@ -352,9 +244,9 @@ def _classify_posture(is_fallen: bool, aspect: float, angle, bbox, keypoints):
     return "Dung"
 
 
-# =====================================================================
-# ALERTS — luu anh + log khi phat hien te nga
-# =====================================================================
+
+
+
 _alerts_lock = threading.Lock()
 _alerts: deque = deque(maxlen=300)
 
@@ -380,56 +272,17 @@ def _save_alerts():
 _load_alerts()
 
 
-def _record_alert(track_id, frame_bgr):
+def _record_alert(cam, track_id, frame_bgr):
     ts = datetime.now()
-    filename = f"fall_id{track_id}_{ts.strftime('%Y%m%d_%H%M%S')}.jpg"
+    filename = f"fall_{cam.id}_id{track_id}_{ts.strftime('%Y%m%d_%H%M%S')}.jpg"
     cv2.imwrite(os.path.join(ALERT_DIR, filename), frame_bgr, [cv2.IMWRITE_JPEG_QUALITY, 90])
-    entry = {"id": int(track_id), "time": ts.strftime("%Y-%m-%d %H:%M:%S"), "filename": filename}
+    entry = {"id": int(track_id), "cam": cam.id, "cam_name": cam.cfg["name"],
+             "time": ts.strftime("%Y-%m-%d %H:%M:%S"), "filename": filename}
     with _alerts_lock:
         _alerts.appendleft(entry)
         _save_alerts()
-    print(f"[ALERT] Phat hien TE NGA — ID {track_id} luc {entry['time']}")
+    print(f"[ALERT] TE NGA — {cam.cfg['name']} ID {track_id} luc {entry['time']}")
     return entry
-
-
-# =====================================================================
-# SHARED STATE (camera + ket qua nhan dien moi nhat)
-# =====================================================================
-state_lock = threading.Lock()
-connected = False
-last_frame_time = 0.0
-frame_timestamps: deque = deque(maxlen=60)
-persons_state: list = []     # danh sach nguoi o frame moi nhat, dung cho /status
-zoom_level = 1.0
-ptz_speed = PTZ_DEFAULT_SPEED
-
-
-cap_lock = threading.Lock()
-cap = None
-
-_clients_lock = threading.Lock()
-_clients: list[queue.Queue] = []
-
-
-def _broadcast(jpeg: bytes):
-    with _clients_lock:
-        dead = []
-        for q in _clients:
-            if q.full():
-                try:
-                    q.get_nowait()
-                except queue.Empty:
-                    pass
-            try:
-                q.put_nowait(jpeg)
-            except queue.Full:
-                dead.append(q)
-        for q in dead:
-            _clients.remove(q)
-
-
-_ENCODE_PARAMS = [int(cv2.IMWRITE_JPEG_QUALITY), 78]
-_FRAME_INTERVAL = 1.0 / TARGET_FPS
 
 
 def apply_zoom(img, zoom):
@@ -446,11 +299,14 @@ def apply_zoom(img, zoom):
 def _draw_overlay(img, persons, fps):
     for p in persons:
         x1, y1, x2, y2 = p["bbox"]
-        color = (0, 0, 255) if p["fallen"] else (0, 200, 90)   # BGR: do neu te nga
+        color = (0, 0, 255) if p["fallen"] else ((0, 165, 255) if p.get("suspect") else (0, 200, 90))   # BGR: do neu te nga
 
         cv2.rectangle(img, (x1, y1), (x2, y2), color, 2)
 
-        label = f'ID {p["id"]}' + ("  TE NGA!" if p["fallen"] else f'  {p.get("posture","")}')
+        who = f'G{p["gid"]}' if p.get("gid") else f'ID {p["id"]}'
+        label = who + ("  TE NGA!" if p["fallen"] else
+                       (f'  Xac nhan {p["suspect_left"]}s' if p.get("suspect") and p.get("suspect_left") is not None
+                        else f'  {p.get("posture","")}'))
         (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.55, 2)
         ly1 = max(y1 - th - 8, 0)
         cv2.rectangle(img, (x1, ly1), (x1 + tw + 8, ly1 + th + 8), color, -1)
@@ -476,13 +332,13 @@ def _draw_overlay(img, persons, fps):
     return img
 
 
-def _run_yolo_track(img):
+def _run_yolo_track(cam, img):
     """Chay YOLO26-Pose + tracking tren 1 frame, tra ve list persons (dict)."""
     persons = []
-    if not MODEL_OK:
+    if not cam.model_ok:
         return persons
     try:
-        results = model.track(
+        results = cam.model.track(
             img, persist=True, tracker=TRACKER_CFG,
             conf=CONF_THRES, iou=IOU_THRES, verbose=False,
         )
@@ -509,8 +365,9 @@ def _run_yolo_track(img):
                 kp = [(float(kpts_xy[i][j][0]), float(kpts_xy[i][j][1]), float(conf_arr[j]))
                       for j in range(n)]
 
-            is_fallen, newly, aspect, angle = _evaluate_fall(tid, bbox, kp)
-            posture = _classify_posture(is_fallen, aspect, angle, bbox, kp)
+            is_fallen, newly, aspect, angle, info = _evaluate_fall(cam, tid, bbox, kp)
+            posture = ("Nghi te nga" if info["suspect"] else "Nam (cham)" if info["slow"]
+                       else _classify_posture(is_fallen, aspect, angle, bbox, kp))
 
             persons.append({
                 "id": tid,
@@ -521,10 +378,11 @@ def _run_yolo_track(img):
                 "aspect": aspect,
                 "angle": angle,
                 "det_conf": round(float(confs[i]), 2) if confs is not None else None,
+                "suspect": info["suspect"], "suspect_left": info["left"], "vel": info["vel"],
+                "gid": None, "newly": newly,
             })
 
-            if newly:
-                _record_alert(tid, img.copy())
+        _finalize(cam, persons, img)
 
     except Exception as e:
         print(f"[YOLO] Loi khi inference/tracking: {e}")
@@ -532,293 +390,565 @@ def _run_yolo_track(img):
     return persons
 
 
-def camera_loop():
-    """Vong lap chinh: doc RTSP -> YOLO tracking -> fall-detect -> ve overlay -> broadcast."""
-    global cap, connected, last_frame_time, persons_state
-
-    frame_count = 0
-    was_connected = False
-    last_log_t = 0.0
-
-    while True:
-        # ---- Ket noi RTSP ----
-        with cap_lock:
-            need_reconnect = (cap is None or not cap.isOpened())
-
-        if need_reconnect:
-            with state_lock:
-                connected = False
-            was_connected = False
-            safe_url = RTSP_URL.replace(_RTSP_PASS, "****") if _RTSP_PASS else RTSP_URL
-            print(f"[CAM] Dang ket noi RTSP: {safe_url}")
-            c = cv2.VideoCapture(RTSP_URL, cv2.CAP_FFMPEG)
-            c.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-            with cap_lock:
-                cap = c
-            if not c.isOpened():
-                print(
-                    "[CAM] Khong mo duoc luong RTSP. Kiem tra: (1) URL/path dung camera "
-                    "chua — chay test_rtsp.py de do; (2) camera va may chay app.py cung mang; "
-                    "(3) RTSP da duoc bat trong app dieu khien camera chua."
-                )
-                time.sleep(2)
-            else:
-                print("[CAM] Da mo duoc luong RTSP, dang cho frame dau tien...")
-            continue
-
-        # ---- Xa buffer cu (giam do tre) ----
-        grabbed = False
-        with cap_lock:
-            for _ in range(4):
-                if cap.grab():
-                    grabbed = True
-                else:
-                    break
-
-        if not grabbed:
-            print("[CAM] Grab that bai — ket noi lai...")
-            with state_lock:
-                connected = False
-            with cap_lock:
-                if cap:
-                    cap.release()
-                cap = None
-            time.sleep(1)
-            continue
-
-        with cap_lock:
-            ok, img = cap.retrieve()
-        if not ok or img is None:
-            continue
-
-        loop_start = time.monotonic()
-
-        with state_lock:
-            connected = True
-            last_frame_time = time.time()
-            frame_timestamps.append(last_frame_time)
-
-        if not was_connected:
-            print("[CAM] Da nhan duoc frame dau tien — camera dang chay binh thuong.")
-            was_connected = True
-
-        with state_lock:
-            zl = zoom_level
-        img = apply_zoom(img, zl)
-
-        if RESIZE_TO:
-            img = cv2.resize(img, RESIZE_TO, interpolation=cv2.INTER_LINEAR)
-
-        persons = _run_yolo_track(img)
-
-        with state_lock:
-            persons_state = persons
-            ts = list(frame_timestamps)
-
-        fps = 0.0
-        if len(ts) >= 2:
-            span = ts[-1] - ts[0]
-            if span > 0:
-                fps = round((len(ts) - 1) / span, 1)
-
-        now_t = time.time()
-        if now_t - last_log_t >= 10:
-            print(f"[CAM] Dang chay — FPS: {fps} | So nguoi: {len(persons)} | "
-                  f"Te nga: {sum(1 for p in persons if p['fallen'])}")
-            last_log_t = now_t
-
-        img = _draw_overlay(img, persons, fps)
-
-        ret, buf = cv2.imencode(".jpg", img, _ENCODE_PARAMS)
-        if ret:
-            _broadcast(buf.tobytes())
-
-        frame_count += 1
-        if frame_count % 30 == 0:
-            _purge_stale_tracks()
-
-        elapsed = time.monotonic() - loop_start
-        wait = _FRAME_INTERVAL - elapsed
-        if wait > 0:
-            time.sleep(wait)
-
-
-threading.Thread(target=camera_loop, daemon=True, name="cam-loop").start()
+# =====================================================================
+# CAI DAT THUAT TOAN — chinh tren web, luu settings.json
+# =====================================================================
+SETTINGS_FILE = os.path.join(BASE_DIR, "settings.json")
+CFG = {"still_sec": 5.0, "long_lying_sec": 60.0, "vel_thresh": 0.9, "reid_thresh": 0.30,
+       "max_gap_sec": 30.0, "global_on": True}
+_LIM = {"still_sec": (1, 300), "long_lying_sec": (0, 3600), "vel_thresh": (0.1, 5),
+        "reid_thresh": (0.05, 1), "max_gap_sec": (1, 600)}
+try:
+    with open(SETTINGS_FILE, encoding="utf-8") as _f:
+        CFG.update({k: v for k, v in json.load(_f).items() if k in CFG})
+except Exception:
+    pass
 
 
 # =====================================================================
-# MJPEG GENERATOR (moi client 1 queue rieng)
+# ID TOAN CUC — cung 1 nguoi di qua nhieu camera chi tinh 1 nguoi
+# Dac trung = histogram mau HSV cua ao + quan; rang buoc = thoi gian + khong trung camera/cung luc
 # =====================================================================
-def generate():
-    q: queue.Queue = queue.Queue(maxsize=3)
-    with _clients_lock:
-        _clients.append(q)
-    try:
-        while True:
+LINK_MIN_FRAMES, LINK_MAX_FRAMES, GID_TTL = 8, 45, 180.0
+
+
+def _hsv_hist(img, box):
+    x1, y1, x2, y2 = (max(int(round(v)), 0) for v in box)
+    if x2 - x1 < 4 or y2 - y1 < 4:
+        return None
+    hsv = cv2.cvtColor(img[y1:y2, x1:x2], cv2.COLOR_BGR2HSV)
+    hst = cv2.calcHist([hsv], [0, 1, 2], None, [8, 3, 3], [0, 180, 0, 256, 0, 256]).flatten()
+    return np.sqrt(hst / hst.sum()) if hst.sum() > 0 else None
+
+
+def _embed(img, p, persons):
+    """Vector mau ao+quan. Chi lay khi nguoi dung thang, ro, khong bi che; nguoc lai tra None
+    (nguoi dang nga/nghi nga bi 'dong bang' dac trung)."""
+    kp = p["keypoints"]
+    x1, y1, x2, y2 = p["bbox"]
+    W = img.shape[1]
+    if kp is None or p["fallen"] or p.get("suspect") or p["aspect"] >= 1.0 or y2 - y1 < 80 or x1 < 4 or x2 > W - 4:
+        return None
+    sh = _midpoint_if_visible(kp[5], kp[6])
+    hp = _midpoint_if_visible(kp[11], kp[12])
+    if not (sh and hp):
+        return None
+    for q in persons:                                   # bi nguoi khac che
+        if q is not p:
+            ix = max(0, min(x2, q["bbox"][2]) - max(x1, q["bbox"][0]))
+            iy = max(0, min(y2, q["bbox"][3]) - max(y1, q["bbox"][1]))
+            if ix * iy > 0.1 * (x2 - x1) * (y2 - y1):
+                return None
+    kn = _midpoint_if_visible(kp[13], kp[14])
+    ly2 = kn[1] if kn else hp[1] + 0.9 * (hp[1] - sh[1])
+    bl, br = x1 + 0.2 * (x2 - x1), x2 - 0.2 * (x2 - x1)
+    up = _hsv_hist(img, (bl, sh[1] + 0.1 * (hp[1] - sh[1]), br, hp[1]))
+    lo = _hsv_hist(img, (bl, hp[1] + 0.1 * (ly2 - hp[1]), br, ly2))
+    if up is None or lo is None:
+        return None
+    return np.concatenate([up, lo]) / math.sqrt(2)
+
+
+class GlobalTracker:
+    def __init__(self):
+        self.lock = threading.RLock()
+        self.gs, self.tracks, self.next_id, self._clean_t = {}, {}, 1, 0.0
+
+    def forget_cam(self, cam_id):
+        with self.lock:
+            for k in [k for k in self.tracks if k[0] == cam_id]:
+                del self.tracks[k]
+            for g in self.gs.values():
+                g["live"].pop(cam_id, None)
+
+    def _touch(self, gid, cam_id, p, now):
+        g = self.gs[gid]
+        g["last_seen"], g["last_cam"] = now, cam_id
+        g["live"][cam_id] = (p["id"], now)
+        if p["fallen"]:
+            g["fallen"][cam_id] = now
+        if p.get("emb") is not None and now - g["last_gal"] > 1.0:
+            g["gallery"].append(p["emb"])
+            g["last_gal"] = now
+        if g["alert_open"] and now - max(g["fallen"].values(), default=0) > 5:
+            g["alert_open"] = False
+
+    def _link(self, cam_id, pend, now):
+        from scipy.optimize import linear_sum_assignment
+        cands = []
+        for gid, g in self.gs.items():
+            lv = g["live"].get(cam_id)
+            if (lv and now - lv[1] < 0.7) or not g["gallery"] or now - g["last_seen"] > CFG["max_gap_sec"]:
+                continue        # cung camera dang co track khac mang ID nay / het han / chua co dac trung
+            cands.append(gid)
+        M = np.full((len(pend), max(len(cands), 1)), 1e6)
+        for i, (p, tr) in enumerate(pend):
+            if not tr["samples"]:
+                continue
+            v = np.mean(tr["samples"], axis=0)
+            v = v / (np.linalg.norm(v) + 1e-9)
+            for j, gid in enumerate(cands):
+                g = self.gs[gid]
+                d = min(1.0 - float(np.dot(v, e)) for e in g["gallery"])
+                gap = max(now - g["last_seen"] - 1.0, 0.0)
+                other_live = any(c != cam_id and now - t[1] < 1.0 for c, t in g["live"].items())
+                cost = d + 0.15 * gap / CFG["max_gap_sec"]
+                if cost <= CFG["reid_thresh"] * (0.8 if other_live else 1.0):   # dang thay o camera khac: chat hon
+                    M[i, j] = cost
+        match = {}
+        if cands:
+            for i, j in zip(*linear_sum_assignment(M)):
+                if M[i, j] < 1e6:
+                    match[i] = cands[j]
+        for i, (p, tr) in enumerate(pend):
+            if i in match:
+                gid = match[i]
+                self.gs[gid]["gallery"].extend(tr["samples"][::3][-2:])
+            else:                                       # khong chac -> tao ID moi (thieu hon bo sot)
+                gid = self.next_id
+                self.next_id += 1
+                self.gs[gid] = {"id": gid, "gallery": deque(tr["samples"][::3][-4:], maxlen=6), "last_seen": now,
+                                "last_cam": cam_id, "live": {}, "fallen": {}, "alert_open": False, "last_gal": now}
+            tr["gid"] = gid
+            self._touch(gid, cam_id, p, now)
+
+    def update(self, cam_id, persons, now):
+        with self.lock:
+            pend = []
+            for p in persons:
+                tr = self.tracks.setdefault((cam_id, p["id"]), {"frames": 0, "samples": [], "gid": None})
+                tr["last"] = now
+                tr["frames"] += 1
+                if p.get("emb") is not None:
+                    tr["samples"].append(p["emb"])
+                    del tr["samples"][:-8]
+                if tr["gid"] is not None and tr["gid"] in self.gs:
+                    self._touch(tr["gid"], cam_id, p, now)
+                elif (len(tr["samples"]) >= 3 and tr["frames"] >= LINK_MIN_FRAMES) or tr["frames"] >= LINK_MAX_FRAMES:
+                    tr["gid"] = None
+                    pend.append((p, tr))
+            if pend:
+                self._link(cam_id, pend, now)
+            for p in persons:
+                p["gid"] = self.tracks[(cam_id, p["id"])]["gid"]
+            if now - self._clean_t > 5:
+                self._clean_t = now
+                for k in [k for k, t in self.tracks.items() if now - t["last"] > 10]:
+                    del self.tracks[k]
+                for i in [i for i, g in self.gs.items() if now - g["last_seen"] > GID_TTL]:
+                    del self.gs[i]
+
+    def claim_fall(self, gid):
+        """Moi nguoi te nga chi 1 canh bao du nhieu camera cung thay."""
+        if gid is None:
+            return True
+        with self.lock:
+            g = self.gs.get(gid)
+            if g is None or not g["alert_open"]:
+                if g is not None:
+                    g["alert_open"] = True
+                return True
+            return False
+
+    def snapshot(self):
+        now = time.time()
+        with self.lock:
+            people = [{"gid": g["id"],
+                       "cams": [cams[c].cfg["name"] for c, (_, t) in list(g["live"].items()) if c in cams and now - t < 3.0],
+                       "fallen": any(now - t < 3.0 for t in g["fallen"].values())}
+                      for g in self.gs.values() if now - g["last_seen"] < 3.0]
+            unlinked = sum(1 for t in self.tracks.values() if t["gid"] is None and now - t["last"] < 1.0)
+        return {"unique_count": len(people) + unlinked, "unlinked": unlinked, "people": people}
+
+
+gt = GlobalTracker()
+
+
+def _finalize(cam, persons, img):
+    """Sau khi nhan dien 1 frame: gan ID toan cuc, roi moi ghi canh bao (1 lan / nguoi)."""
+    if CFG["global_on"]:
+        for p in persons:
+            p["emb"] = _embed(img, p, persons)
+        gt.update(cam.id, persons, time.time())
+    for p in persons:
+        if p.pop("newly", False) and gt.claim_fall(p.get("gid") if CFG["global_on"] else None):
+            _record_alert(cam, p.get("gid") or p["id"], img.copy())
+
+
+# =====================================================================
+# MOI CAMERA = 1 DOI TUONG RIENG (luong RTSP, model YOLO + tracker, PTZ, zoom)
+# =====================================================================
+class Camera:
+    def __init__(self, cfg):
+        self.cfg, self.id = cfg, cfg["id"]
+        gt.forget_cam(self.id)
+        self.stop_ev = threading.Event()
+        self.lock = threading.Lock()
+        self.cap_lock, self.cap = threading.Lock(), None
+        self.connected, self.last_frame_time = False, 0.0
+        self.stamps, self.persons = deque(maxlen=60), []
+        self.zoom, self.speed = 1.0, PTZ_DEFAULT_SPEED
+        self.model, self.model_ok = None, False     # moi camera 1 model rieng de tracker khong lan ID
+        self.tracks, self.track_lock = {}, threading.Lock()
+        self.clients, self.clients_lock = [], threading.Lock()
+        self.ptz, self.token, self.ptz_ok = None, None, False
+        self.vx = self.vy = 0.0
+        self.ptz_ev = threading.Event()
+        for fn in (self._load_model, self._onvif_connect, self._ptz_worker, self._loop):
+            threading.Thread(target=fn, daemon=True, name=f"{self.id}-{fn.__name__}").start()
+
+    def _load_model(self):
+        try:
+            self.model = YOLO(MODEL_PATH)
+            self.model.predict(np.zeros((640, 640, 3), dtype=np.uint8), verbose=False)
+            self.model_ok = True
+        except Exception as e:
+            print(f"[{self.cfg['name']}] Loi nap model: {e}")
+
+    def _onvif_connect(self):
+        c = self.cfg
+        if not c["onvif_enabled"]:
+            return
+        try:
+            from onvif import ONVIFCamera
+            import onvif as _o
+            wsdl = os.path.join(os.path.dirname(_o.__file__), "wsdl")
+            kw = {"wsdl_dir": wsdl} if os.path.isdir(wsdl) else {}
+            cam = ONVIFCamera(c["ip"], c["onvif_port"], c["user"], c["password"], **kw)
+            self.ptz = cam.create_ptz_service()
+            self.token = cam.create_media_service().GetProfiles()[0].token
+            self.ptz_ok = True
+            print(f"[{c['name']}] Da ket noi PTZ {c['ip']}:{c['onvif_port']}")
+        except ImportError:
+            print("[ONVIF] Chua cai onvif-zeep: pip install onvif-zeep")
+        except Exception as e:
+            print(f"[{c['name']}] Khong ket noi duoc PTZ ({c['ip']}:{c['onvif_port']}): {e}")
+
+    def ptz_set(self, vx, vy):
+        self.vx, self.vy = float(vx), float(vy)
+        self.ptz_ev.set()
+
+    def _ptz_worker(self):
+        sent = (0.0, 0.0)
+        while not self.stop_ev.is_set():
+            self.ptz_ev.wait(timeout=0.3)
+            self.ptz_ev.clear()
+            v = (self.vx, self.vy)
+            if not self.ptz_ok or v == sent:
+                continue
             try:
-                jpeg = q.get(timeout=5.0)
+                if v == (0.0, 0.0):
+                    self.ptz.Stop({"ProfileToken": self.token})
+                else:
+                    req = self.ptz.create_type("ContinuousMove")
+                    req.ProfileToken = self.token
+                    req.Velocity = {"PanTilt": {"x": v[0], "y": v[1]}}
+                    self.ptz.ContinuousMove(req)
+                sent = v
+            except Exception as e:
+                print(f"[{self.cfg['name']}] Loi PTZ: {e}")
+
+    def _broadcast(self, jpeg):
+        with self.clients_lock:
+            for q in list(self.clients):
+                if q.full():
+                    try:
+                        q.get_nowait()
+                    except queue.Empty:
+                        pass
+                try:
+                    q.put_nowait(jpeg)
+                except queue.Full:
+                    self.clients.remove(q)
+
+    def fps(self):
+        with self.lock:
+            ts = list(self.stamps)
+        return round((len(ts) - 1) / (ts[-1] - ts[0]), 1) if len(ts) >= 2 and ts[-1] > ts[0] else 0.0
+
+    def reconnect(self):
+        with self.cap_lock:
+            if self.cap:
+                self.cap.release()
+            self.cap = None
+
+    def stop(self):
+        self.stop_ev.set()
+        self.ptz_ev.set()
+        self.reconnect()
+        gt.forget_cam(self.id)
+
+    def _loop(self):
+        c, url, n, last_log, was = self.cfg, rtsp_url(self.cfg), 0, 0.0, False
+        safe = url.replace(quote(c["password"], safe=""), "****") if c["password"] else url
+        while not self.stop_ev.is_set():
+            with self.cap_lock:
+                need = self.cap is None or not self.cap.isOpened()
+            if need:
+                self.connected = was = False
+                print(f"[{c['name']}] Dang ket noi RTSP: {safe}")
+                cap = cv2.VideoCapture(url, cv2.CAP_FFMPEG)
+                cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+                with self.cap_lock:
+                    self.cap = cap
+                if not cap.isOpened():
+                    print(f"[{c['name']}] Khong mo duoc RTSP. Kiem tra IP/port/tai khoan/mat khau/duong dan "
+                          "va camera phai cung mang voi may chay app.py.")
+                    self.stop_ev.wait(2)
+                continue
+
+            have = grabbed = ok = False
+            img = None
+            with self.cap_lock:                       # xa buffer cu de giam tre
+                if self.cap is not None:
+                    have = True
+                    for _ in range(4):
+                        if self.cap.grab():
+                            grabbed = True
+                        else:
+                            break
+                    if grabbed:
+                        ok, img = self.cap.retrieve()
+            if not have:
+                continue
+            if not grabbed:
+                print(f"[{c['name']}] Grab that bai — ket noi lai...")
+                self.connected = False
+                self.reconnect()
+                self.stop_ev.wait(1)
+                continue
+            if not ok or img is None:
+                continue
+
+            t0, now = time.monotonic(), time.time()
+            with self.lock:
+                self.connected, self.last_frame_time = True, now
+                self.stamps.append(now)
+                zl = self.zoom
+            if not was:
+                print(f"[{c['name']}] Da nhan frame dau tien.")
+                was = True
+            img = apply_zoom(img, zl)
+            if RESIZE_TO:
+                img = cv2.resize(img, RESIZE_TO, interpolation=cv2.INTER_LINEAR)
+            persons = _run_yolo_track(self, img)
+            with self.lock:
+                self.persons = persons
+            fps = self.fps()
+            if now - last_log >= 10:
+                print(f"[{c['name']}] FPS {fps} | Nguoi {len(persons)} | Te nga {sum(p['fallen'] for p in persons)}")
+                last_log = now
+            ret, buf = cv2.imencode(".jpg", _draw_overlay(img, persons, fps), ENCODE_PARAMS)
+            if ret:
+                self._broadcast(buf.tobytes())
+            n += 1
+            if n % 30 == 0:
+                _purge_stale_tracks(self)
+            self.stop_ev.wait(max(0.0, FRAME_INTERVAL - (time.monotonic() - t0)))
+        self.reconnect()
+
+    def summary(self):
+        fps = self.fps()
+        with self.lock:
+            age = (time.time() - self.last_frame_time) if self.last_frame_time else None
+            persons, zoom, speed, conn = list(self.persons), self.zoom, self.speed, self.connected
+        return {"id": self.id, "name": self.cfg["name"], "online": bool(conn and age is not None and age < 3),
+                "model_ok": self.model_ok, "ptz_ok": self.ptz_ok, "zoom": zoom, "speed": speed, "fps": fps,
+                "frame_age_ms": round(age * 1000) if age else None, "person_count": len(persons),
+                "fall_count": sum(1 for p in persons if p["fallen"]),
+                "suspect_count": sum(1 for p in persons if p.get("suspect"))}, persons
+
+    def public(self):
+        d = {k: v for k, v in self.cfg.items() if k != "password"}
+        d["has_password"] = bool(self.cfg["password"])
+        return d
+
+
+cams = {}
+cams_lock = threading.RLock()
+
+
+# =====================================================================
+# ROUTES
+# =====================================================================
+def get_cam():
+    cid = request.args.get("cam")
+    with cams_lock:
+        cam = cams.get(cid) if cid else next(iter(cams.values()), None)
+    if cam is None:
+        abort(Response('{"error":"camera not found"}', 404, mimetype="application/json"))
+    return cam
+
+
+def admin(fn):
+    @functools.wraps(fn)
+    def wrapper(*a, **k):
+        if ADMIN_TOKEN and not hmac.compare_digest(request.headers.get("X-Admin-Token", ""), ADMIN_TOKEN):
+            return jsonify(error="Can ma quan tri (ADMIN_TOKEN) de chinh sua camera"), 401
+        return fn(*a, **k)
+    return wrapper
+
+
+@app.route("/")
+def index():
+    return send_from_directory(WEB_DIR, "index.html")
+
+
+@app.route("/config.js")
+def config_js():
+    return send_from_directory(WEB_DIR, "config.js")
+
+
+@app.route("/cameras")
+def cameras_list():
+    with cams_lock:
+        lst = list(cams.values())
+    return jsonify([{**c.public(), **c.summary()[0]} for c in lst])
+
+
+@app.route("/cameras", methods=["POST"])
+@admin
+def cameras_add():
+    try:
+        cfg = _norm(request.get_json(force=True) or {})
+    except (ValueError, TypeError):
+        return jsonify(error="Du lieu khong hop le"), 400
+    if not cfg["ip"]:
+        return jsonify(error="Thieu dia chi IP"), 400
+    with cams_lock:
+        cams[cfg["id"]] = Camera(cfg)
+        _save_cfgs()
+    return jsonify(id=cfg["id"]), 201
+
+
+@app.route("/cameras/<cid>", methods=["PUT"])
+@admin
+def cameras_edit(cid):
+    with cams_lock:
+        old = cams.get(cid)
+        if not old:
+            return jsonify(error="Khong tim thay camera"), 404
+        try:
+            cfg = _norm(request.get_json(force=True) or {}, old.cfg)
+        except (ValueError, TypeError):
+            return jsonify(error="Du lieu khong hop le"), 400
+        if not cfg["ip"]:
+            return jsonify(error="Thieu dia chi IP"), 400
+        old.stop()
+        cams[cid] = Camera(cfg)
+        _save_cfgs()
+    return jsonify(id=cid)
+
+
+@app.route("/cameras/<cid>", methods=["DELETE"])
+@admin
+def cameras_del(cid):
+    with cams_lock:
+        cam = cams.pop(cid, None)
+        if cam:
+            cam.stop()
+            _save_cfgs()
+    return jsonify(status="ok")
+
+
+def generate(cam):
+    q = queue.Queue(maxsize=3)
+    with cam.clients_lock:
+        cam.clients.append(q)
+    try:
+        while not cam.stop_ev.is_set():
+            try:
+                jpeg = q.get(timeout=1.0)
             except queue.Empty:
                 continue
             yield (b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + jpeg + b"\r\n")
     finally:
-        with _clients_lock:
-            if q in _clients:
-                _clients.remove(q)
-
-
-# =====================================================================
-# ROUTES — TRANG CHINH & VIDEO
-# =====================================================================
-@app.route("/")
-def index():
-    return render_template("index.html")
+        with cam.clients_lock:
+            if q in cam.clients:
+                cam.clients.remove(q)
 
 
 @app.route("/video_feed")
 def video_feed():
-    resp = Response(generate(), mimetype="multipart/x-mixed-replace; boundary=frame")
+    resp = Response(generate(get_cam()), mimetype="multipart/x-mixed-replace; boundary=frame")
     resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
     resp.headers["Pragma"] = "no-cache"
     resp.headers["X-Accel-Buffering"] = "no"
     return resp
 
 
-# =====================================================================
-# ROUTES — API TRANG THAI
-# =====================================================================
 @app.route("/status")
 def status():
-    now = time.time()
-    with state_lock:
-        conn = connected
-        lft = last_frame_time
-        persons = list(persons_state)
-        ts = list(frame_timestamps)
-
-    fps = 0.0
-    if len(ts) >= 2:
-        span = ts[-1] - ts[0]
-        if span > 0:
-            fps = round((len(ts) - 1) / span, 1)
-
-    age = (now - lft) if lft else None
-    online = conn and age is not None and age < 3
-
-    with state_lock:
-        zl = zoom_level
-        spd = ptz_speed
-
-    out_persons = [{
-        "id": p["id"],
-        "bbox": p["bbox"],
-        "fallen": p["fallen"],
-        "posture": p.get("posture", "Khong ro"),
-        "aspect_ratio": p["aspect"],
-        "torso_angle": p["angle"],
-        "det_conf": p["det_conf"],
-        "keypoints": p["keypoints"],   # [[x,y,conf], ...] 17 diem — de web ve neu can
-    } for p in persons]
-
-    return jsonify({
-        "online": online,
-        "model_ok": MODEL_OK,
-        "ptz_ok": PTZ_OK,
-        "zoom": zl,
-        "speed": spd,
-        "fps": fps,
-        "frame_age_ms": round(age * 1000) if age else None,
-        "person_count": len(persons),
-        "fall_count": sum(1 for p in persons if p["fallen"]),
-        "persons": out_persons,
-    })
+    s, persons = get_cam().summary()
+    s["persons"] = [{"id": p["id"], "bbox": p["bbox"], "fallen": p["fallen"], "posture": p.get("posture", "Khong ro"),
+                     "aspect_ratio": p["aspect"], "torso_angle": p["angle"], "det_conf": p["det_conf"],
+                     "keypoints": p["keypoints"], "gid": p.get("gid"), "suspect": p.get("suspect", False),
+                     "suspect_left": p.get("suspect_left"), "vel": p.get("vel", 0)} for p in persons]
+    return jsonify(s)
 
 
 @app.route("/reconnect")
 def reconnect():
-    global cap
-    with cap_lock:
-        if cap:
-            cap.release()
-        cap = None
-    # Also attempt ONVIF/PTZ reconnect in background (useful after installing onvif libs)
-    def _try_onvif():
-        try:
-            _onvif_connect()
-        except Exception as e:
-            print(f"[ONVIF] Reconnect attempt failed: {e}")
-
-    threading.Thread(target=_try_onvif, daemon=True, name="onvif-reconnect").start()
-    return jsonify({"status": "reconnecting"})
+    cid = request.args.get("cam")
+    with cams_lock:
+        targets = [cams[cid]] if cid in cams else list(cams.values())
+    for c in targets:
+        c.reconnect()
+        if not c.ptz_ok:
+            threading.Thread(target=c._onvif_connect, daemon=True).start()
+    return jsonify(status="reconnecting")
 
 
-# =====================================================================
-# ROUTES — DIEU KHIEN GOC CAMERA (PTZ) + ZOOM
-# =====================================================================
 @app.route("/joystick")
 def joystick():
+    cam = get_cam()
     try:
         x = max(-1.0, min(1.0, float(request.args.get("x", 0))))
         y = max(-1.0, min(1.0, float(request.args.get("y", 0))))
     except (TypeError, ValueError):
         x = y = 0.0
-    with state_lock:
-        spd = ptz_speed
-    ptz_set(x * spd, y * spd)
+    cam.ptz_set(x * cam.speed, y * cam.speed)
     return "", 204
 
 
 @app.route("/stop")
 def stop_ptz():
-    ptz_set(0.0, 0.0)
+    get_cam().ptz_set(0.0, 0.0)
     return "", 204
 
 
 @app.route("/set_speed")
 def set_speed():
-    global ptz_speed
+    cam = get_cam()
     try:
         v = float(request.args.get("value", PTZ_DEFAULT_SPEED))
     except (TypeError, ValueError):
         v = PTZ_DEFAULT_SPEED
-    v = max(0.05, min(v, 1.0))
-    with state_lock:
-        ptz_speed = v
-    return jsonify({"speed": v})
+    cam.speed = max(0.05, min(v, 1.0))
+    return jsonify({"speed": cam.speed})
 
 
-@app.route("/zoom_in")
-def zoom_in():
-    global zoom_level
-    with state_lock:
-        zoom_level = min(round(zoom_level + ZOOM_STEP, 2), MAX_DIGITAL_ZOOM)
-        zl = zoom_level
-    return jsonify({"zoom": zl})
+@app.route("/zoom_<action>")
+def zoom(action):
+    cam = get_cam()
+    if action not in ("in", "out", "reset"):
+        abort(404)
+    with cam.lock:
+        if action == "reset":
+            cam.zoom = 1.0
+        elif action == "in":
+            cam.zoom = min(round(cam.zoom + ZOOM_STEP, 2), MAX_DIGITAL_ZOOM)
+        else:
+            cam.zoom = max(round(cam.zoom - ZOOM_STEP, 2), 1.0)
+        z = cam.zoom
+    return jsonify({"zoom": z})
 
 
-@app.route("/zoom_out")
-def zoom_out():
-    global zoom_level
-    with state_lock:
-        zoom_level = max(round(zoom_level - ZOOM_STEP, 2), 1.0)
-        zl = zoom_level
-    return jsonify({"zoom": zl})
-
-
-@app.route("/zoom_reset")
-def zoom_reset():
-    global zoom_level
-    with state_lock:
-        zoom_level = 1.0
-    return jsonify({"zoom": 1.0})
-
-
-# =====================================================================
-# ROUTES — LICH SU CANH BAO TE NGA
-# =====================================================================
 @app.route("/alerts")
 def list_alerts():
+    cid = request.args.get("cam")
     with _alerts_lock:
-        return jsonify(list(_alerts))
+        return jsonify([a for a in _alerts if not cid or a.get("cam") == cid])
 
 
 @app.route("/alerts/<path:filename>")
@@ -829,6 +959,8 @@ def get_alert_image(filename):
 @app.route("/alerts/<path:filename>/delete", methods=["DELETE"])
 def delete_alert(filename):
     global _alerts
+    if os.path.basename(filename) != filename:
+        abort(400)
     path = os.path.join(ALERT_DIR, filename)
     if os.path.exists(path):
         os.remove(path)
@@ -838,21 +970,51 @@ def delete_alert(filename):
     return jsonify({"status": "ok"})
 
 
-# No /info route (ngrok support removed)
+@app.route("/global")
+def global_info():
+    if not CFG["global_on"]:
+        with cams_lock:
+            n = sum(c.summary()[0]["person_count"] for c in cams.values())
+        return jsonify(unique_count=n, people=[])
+    return jsonify(gt.snapshot())
 
 
-# =====================================================================
-# MAIN — waitress (on dinh hon Flask dev server tren Windows)
-# =====================================================================
+@app.route("/settings")
+def settings_get():
+    return jsonify(CFG)
+
+
+@app.route("/settings", methods=["POST"])
+@admin
+def settings_set():
+    d = request.get_json(force=True, silent=True) or {}
+    new = dict(CFG)
+    try:
+        for k, (lo, hi) in _LIM.items():
+            if k in d:
+                new[k] = max(lo, min(hi, float(d[k])))
+    except (TypeError, ValueError):
+        return jsonify(error="Gia tri khong hop le"), 400
+    if "global_on" in d:
+        new["global_on"] = bool(d["global_on"])
+    CFG.update(new)
+    with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
+        json.dump(CFG, f, indent=2)
+    return jsonify(CFG)
+
+
+for _cfg in _load_cfgs():
+    cams[_cfg["id"]] = Camera(_cfg)
+if cams and not os.path.exists(CAMERAS_FILE):
+    _save_cfgs()
+
 if __name__ == "__main__":
-    # Start server (no ngrok)
-
+    if not ADMIN_TOKEN:
+        print("[CANH BAO] Chua dat ADMIN_TOKEN — ai truy cap duoc URL deu them/sua/xoa duoc camera.")
     try:
         from waitress import serve
         print("[SERVER] Chay voi waitress tren port 5000...")
-        serve(app, host="0.0.0.0", port=5000, threads=8,
-              channel_timeout=300, cleanup_interval=30)
+        serve(app, host="0.0.0.0", port=5000, threads=32, channel_timeout=300, cleanup_interval=30)
     except ImportError:
-        print("[SERVER] waitress chua cai — chay Flask dev server")
-        print("[SERVER] De on dinh hon: pip install waitress")
+        print("[SERVER] waitress chua cai — chay Flask dev server (pip install waitress de on dinh hon)")
         app.run(host="0.0.0.0", port=5000, threaded=True)
